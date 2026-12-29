@@ -1,8 +1,5 @@
-//! Shared catalog assembly: invert routes into a stop→services map and stamp
-//! a [`BusCatalog`]. Ungated — used by both the direct-`DataMall` fetch
-//! (`bus_catalog::fetch`, which additionally parses the LTA `OData` page
-//! envelope) and the worker-backed fetch (`worker::client::fetch_catalog`,
-//! which gets plain JSON arrays and has no envelope to parse).
+//! Catalog assembly: invert routes into a stop→services map and stamp a
+//! [`BusCatalog`].
 
 use std::collections::BTreeMap;
 
@@ -19,9 +16,7 @@ pub fn service_sort_key(service: &str) -> (u32, String) {
 }
 
 /// Assemble a full [`BusCatalog`] from parsed stops and raw `(stop, service)`
-/// route pairs, stamped with `now`. Shared by the direct-`DataMall` fetch
-/// (`bus_catalog::fetch`) and the worker-backed fetch
-/// (`worker::client::fetch_catalog`) so both build the catalog identically.
+/// route pairs, stamped with `now`.
 #[must_use]
 pub fn assemble_catalog(
     stops: Vec<BusStop>,

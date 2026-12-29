@@ -5,15 +5,17 @@
 
 use std::env;
 
+use sgbr_core::lta::account_key::AccountKey;
 use sgbr_core::lta::arrival::service_arrivals;
-use sgbr_core::lta::client::fetch_arrivals;
+use sgbr_core::lta::client::LtaClient;
 use time::OffsetDateTime;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = env::var("LTA_ACCOUNT_KEY").map_err(|_e| "set LTA_ACCOUNT_KEY in the environment")?;
     let stop = env::args().nth(1).unwrap_or_else(|| "83139".to_owned());
 
-    let response = fetch_arrivals(&key, &stop)?;
+    let key = AccountKey::parse(&key).ok_or("LTA_ACCOUNT_KEY is not a usable key")?;
+    let response = LtaClient::default().arrivals(&key, &stop)?;
     let now = OffsetDateTime::now_utc();
     for svc in service_arrivals(&response, now) {
         // `print_stdout` is denied in library code, but examples are binaries

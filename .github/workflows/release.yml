@@ -1,0 +1,92 @@
+---
+# Publishes a signed APK as a GitHub release on a vX.Y.Z tag (cut with
+# `just release`). Obtainium installs and updates the app from there.
+
+name: Release
+
+"on":
+  push:
+    tags:
+      - 'v*'
+  # Started on the tag by weekly-release.yml: tags pushed with GITHUB_TOKEN do
+  # not trigger workflows. Run on anything else, the tag check below fails.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  apk:
+    name: Publish APK
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches app version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          CARGO_VERSION=$(sed -nE 's/^version = "([^"]+)"$/\1/p' Cargo.toml | head -1)
+          if [ "$RELEASE_TAG" != "v$CARGO_VERSION" ]; then
+            echo "Tag $RELEASE_TAG does not match Cargo.toml ($CARGO_VERSION)."
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-ndk
+
+      # The runner image ships the Android SDK, NDK and JDK 17.
+      - name: Select the NDK
+        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+
+      - name: Build the native library
+        run: >-
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs
+          build --release --locked --lib
+
+      # The signing key only exists during this step, after all the Rust
+      # dependencies have been built.
+      - name: Assemble and sign the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SGBR_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SGBR_KEYSTORE: ${{ runner.temp }}/release.p12
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$SGBR_KEYSTORE_PASSWORD" ]; then
+            echo "The ANDROID_KEYSTORE_* secrets are not set (see README.md, Releases)."
+            exit 1
+          fi
+          trap 'rm -f "$SGBR_KEYSTORE"' EXIT
+          base64 -d <<< "$KEYSTORE_BASE64" > "$SGBR_KEYSTORE"
+          ./android/gradlew -p android --no-daemon assembleRelease
+          mv android/app/build/outputs/apk/release/app-release.apk \
+            "sgbusoready-$RELEASE_TAG.apk"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sgbusoready-*.apk
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" "sgbusoready-$RELEASE_TAG.apk" \
+            --title "SG Bus Ready $RELEASE_TAG" --generate-notes

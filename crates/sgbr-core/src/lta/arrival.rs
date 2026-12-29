@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -114,7 +113,7 @@ mod tests {
 /// One bus-stop's upcoming arrivals, soonest-first, with buses arriving at the
 /// same whole minute grouped together. Drives both the in-app per-stop timeline
 /// and the Live Update notification line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StopArrivals {
     /// LTA bus stop code.
     pub code: String,
@@ -125,7 +124,7 @@ pub struct StopArrivals {
 }
 
 /// One arrival group: every tracked bus arriving at the same whole minute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrivalItem {
     /// Whole-minute countdown (0 = due). Never negative.
     pub minutes: i64,
@@ -135,8 +134,8 @@ pub struct ArrivalItem {
 
 /// Build the arrival groups for the services in `tracked`, dropping past
 /// (negative-minute) arrivals and grouping same-minute buses, ascending by
-/// minute. This is what the worker's SSE push path computes per stop; the
-/// app wraps the result in a [`StopArrivals`] with the stop's cached name.
+/// minute. Computed when a view is rendered rather than when the response was
+/// fetched, so countdowns keep moving while the network is down.
 #[must_use]
 pub fn arrival_items(
     tracked: &[String],

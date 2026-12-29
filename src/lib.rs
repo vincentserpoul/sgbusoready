@@ -63,7 +63,8 @@ use sgbr_core::bus_catalog::store as catalog_store;
 use sgbr_core::commute::model::{Commute, CommuteStop};
 use sgbr_core::commute::store::CommuteStore;
 use sgbr_core::error::CoreError;
-use sgbr_core::worker::credentials::WorkerCredentials;
+use sgbr_core::lta::account_key::{AccountKey, REQUEST_KEY_URL};
+use sgbr_core::lta::client::LtaClient;
 use slint::{ComponentHandle, Model, SharedString, Timer, TimerMode};
 use time::OffsetDateTime;
 use time::macros::offset;
@@ -79,28 +80,21 @@ use rows::refresh_arrivals;
 
 type Store = Rc<RefCell<CommuteStore>>;
 
-/// Worker base URL, injected at build time (empty if unset → no server
-/// configured, the invite screen reports it rather than trying to connect).
-pub(crate) const WORKER_URL: &str = match option_env!("SGBR_WORKER_URL") {
-    Some(u) => u,
-    None => "",
-};
-
 /// Wall-clock "now" in Singapore time (UTC+8, no DST).
 pub(crate) fn now_sgt() -> OffsetDateTime {
     OffsetDateTime::now_utc().to_offset(offset!(+8))
 }
 
-/// Where worker device credentials are cached — `worker.json`, a sibling of
-/// the commute store (mirrors `catalog::catalog_path`'s idiom).
-pub(crate) fn credentials_path(store_path: &Path) -> PathBuf {
-    store_path.with_file_name("worker.json")
+/// Where the user's LTA account key is kept: `account_key.json`, beside the
+/// commute store. Android backups exclude it by name (`res/xml`).
+fn key_path(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("account_key.json")
 }
 
-/// Load cached worker credentials, if any (missing/unreadable/corrupt → `None`
-/// — the caller falls back to the invite screen rather than erroring).
-pub(crate) fn load_credentials(path: &Path) -> Option<WorkerCredentials> {
-    sgbr_core::worker::credentials::load(path).ok()
+/// The saved account key; `None` when there is none (or it is unreadable), in
+/// which case the user is asked for one.
+pub(crate) fn load_key(store_path: &Path) -> Option<AccountKey> {
+    AccountKey::load(&key_path(store_path)).ok()
 }
 
 /// Stash of the editor window so the native time-picker / back JNI callbacks can
@@ -118,7 +112,7 @@ thread_local! {
     /// `Store` (`Rc<RefCell<CommuteStore>>`), which is `!Send` — but
     /// `ArrivalsFeed::add_listener` and `slint::invoke_from_event_loop` both
     /// require `Send` closures, since the feed calls listeners from its
-    /// background stream thread. Set once in `run_app`; the feed listener
+    /// background polling thread. Set once in `run_app`; the feed listener
     /// (itself capture-free, so trivially `Send`) hops to the UI thread via
     /// `invoke_from_event_loop` and, from there — safely on the same thread
     /// this was set from — invokes it through the thread-local.
@@ -169,10 +163,7 @@ pub extern "C" fn Java_com_sgbuscommute_CommuteNative_onTimePicked<'local>(
     minute: jni::sys::jint,
 ) {
     env.with_env(|env| -> jni::errors::Result<()> {
-        let tag: String = tag
-            .mutf8_chars(env)
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+        let tag: String = tag.mutf8_chars(env).map_or_default(|s| s.to_string());
         let _ = slint::invoke_from_event_loop(move || {
             if let Ok(guard) = EDITOR_WINDOW.lock()
                 && let Some(w) = guard.as_ref().and_then(slint::Weak::upgrade)
@@ -261,20 +252,64 @@ fn repaint(window: &AppWindow, store: &CommuteStore, path: &Path) {
     refresh_arrivals(window, store, path);
 }
 
-/// The worker answered the arrivals stream with `401`/`403`: this device was
-/// revoked (or the worker lost its store). The cached credentials are dead
-/// weight — drop them and send the user back to the invite screen instead of
-/// silently showing "no buses" forever.
-fn handle_revoked(window: &AppWindow, store_path: &Path) {
-    if !window.get_registered() {
+/// LTA rejected the saved key (revoked or expired): drop it and ask for another
+/// instead of silently showing "no buses" forever.
+fn handle_key_rejected(window: &AppWindow, store_path: &Path) {
+    if !window.get_has_key() {
         return;
     }
-    let _ = std::fs::remove_file(credentials_path(store_path));
-    window.set_registered(false);
-    window.set_invite_error(SharedString::from(
-        "this device is no longer registered — enter a new invite code",
+    let _ = std::fs::remove_file(key_path(store_path));
+    window.set_has_key(false);
+    window.set_key_error(SharedString::from(
+        "LTA no longer accepts this key. Enter a new one.",
     ));
-    window.set_screen(Screen::Invite);
+    window.set_screen(Screen::Key);
+}
+
+/// Check the entered key with LTA on a background thread; once accepted, save
+/// it and go back to the list.
+fn handle_save_key(window: &AppWindow, catalog: &Catalog, store_path: &Path) {
+    let Some(key) = AccountKey::parse(&window.get_key_input()) else {
+        window.set_key_error(SharedString::from("Paste your LTA account key first."));
+        return;
+    };
+    window.set_key_busy(true);
+    window.set_key_error(SharedString::new());
+    let weak = window.as_weak();
+    let catalog = Arc::clone(catalog);
+    let store_path = store_path.to_path_buf();
+    std::thread::spawn(move || {
+        let outcome = LtaClient::default()
+            .verify_key(&key)
+            .and_then(|()| key.save(&key_path(&store_path)));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else {
+                return;
+            };
+            w.set_key_busy(false);
+            if let Err(e) = outcome {
+                w.set_key_error(SharedString::from(key_error_message(&e)));
+                return;
+            }
+            feed().clear_rejection();
+            w.set_key_input(SharedString::new());
+            w.set_has_key(true);
+            w.set_screen(Screen::List);
+            spawn_refresh_if_stale(&catalog, &w, &store_path);
+            run_arrivals_changed();
+        });
+    });
+}
+
+const fn key_error_message(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::Unauthorized => "LTA did not accept this key. Check that you copied all of it.",
+        CoreError::Io(_) => "The key works, but it could not be saved on this device.",
+        CoreError::Http(_)
+        | CoreError::Parse(_)
+        | CoreError::NoArrival
+        | CoreError::InvalidTimestamp(_) => "Can't reach LTA. Check your connection and try again.",
+    }
 }
 
 fn handle_save(window: &AppWindow, store: &Store, path: &Path, form_stops: &FormStops) {
@@ -347,10 +382,11 @@ pub fn run_app(store_path: PathBuf) -> Result<(), slint::PlatformError> {
 
     let window = AppWindow::new()?;
     let form_stops: FormStops = Rc::new(RefCell::new(Vec::new()));
-    let registered = load_credentials(&credentials_path(&store_path)).is_some();
-    window.set_registered(registered);
-    if !registered {
-        window.set_screen(Screen::Invite);
+    let has_key = load_key(&store_path).is_some();
+    window.set_has_key(has_key);
+    window.set_request_key_url(SharedString::from(REQUEST_KEY_URL));
+    if !has_key {
+        window.set_screen(Screen::Key);
     }
     repaint(&window, &store.borrow(), &store_path);
     with_catalog(&catalog, |cat| {
@@ -370,10 +406,8 @@ pub fn run_app(store_path: PathBuf) -> Result<(), slint::PlatformError> {
         *cell.borrow_mut() = Some(Box::new(move || {
             if let Some(w) = weak.upgrade() {
                 repaint(&w, &repaint_store.borrow(), &repaint_path);
-                // Checked *after* `refresh_arrivals`, whose `set_plans` is what
-                // clears the rejection once a fresh token is on disk.
-                if feed().auth_rejected() {
-                    handle_revoked(&w, &repaint_path);
+                if feed().key_rejected() {
+                    handle_key_rejected(&w, &repaint_path);
                 }
             }
         }));
@@ -538,69 +572,14 @@ pub fn run_app(store_path: PathBuf) -> Result<(), slint::PlatformError> {
     let w = window.as_weak();
     let c = Arc::clone(&catalog);
     let p = Rc::clone(&store_path);
-    window.on_register_invite(move |code| {
-        let Some(w) = w.upgrade() else {
-            return;
-        };
-        let trimmed = code.trim();
-        if trimmed.is_empty() {
-            w.set_invite_error(SharedString::from("enter an invite code"));
-            return;
+    window.on_save_key(move || {
+        if let Some(w) = w.upgrade() {
+            handle_save_key(&w, &c, &p);
         }
-        if WORKER_URL.is_empty() {
-            w.set_invite_error(SharedString::from("no server configured in this build"));
-            return;
-        }
-        w.set_invite_busy(true);
-        w.set_invite_error(SharedString::new());
-        let weak = w.as_weak();
-        let catalog = Arc::clone(&c);
-        let store_path: PathBuf = (*p).clone();
-        let code = trimmed.to_owned();
-        std::thread::spawn(
-            move || match sgbr_core::worker::client::register(WORKER_URL, &code) {
-                Ok(creds) => {
-                    let saved = creds.save(&credentials_path(&store_path));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak.upgrade() {
-                            w.set_invite_busy(false);
-                            // The invite is consumed server-side either way;
-                            // hiding a failed save would strand the device at
-                            // the next launch with no way back in.
-                            if let Err(e) = saved {
-                                w.set_invite_error(SharedString::from(format!(
-                                    "registered, but saving credentials failed: {e}"
-                                )));
-                                return;
-                            }
-                            w.set_invite_error(SharedString::new());
-                            w.set_registered(true);
-                            w.set_screen(Screen::List);
-                            spawn_refresh_if_stale(&catalog, &w, &store_path);
-                            run_arrivals_changed();
-                        }
-                    });
-                }
-                Err(err) => {
-                    let message = match err {
-                        CoreError::Auth(_) => "invite not accepted — check the code",
-                        CoreError::Http(_)
-                        | CoreError::Parse(_)
-                        | CoreError::NoArrival
-                        | CoreError::InvalidTimestamp(_)
-                        | CoreError::Io(_)
-                        | CoreError::Crypto(_) => "cannot reach the server",
-                    };
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak.upgrade() {
-                            w.set_invite_busy(false);
-                            w.set_invite_error(SharedString::from(message));
-                        }
-                    });
-                }
-            },
-        );
     });
+    // Slint opens the browser itself where its backend can (desktop).
+    #[cfg(target_os = "android")]
+    window.on_open_url_fallback(|url| android_bridge::open_url(&url));
 
     // Every 15s: retry a missing/stale catalog fetch (a no-op once it has
     // landed), and refresh the list's hero + live arrivals while it is showing.
@@ -622,50 +601,6 @@ pub fn run_app(store_path: PathBuf) -> Result<(), slint::PlatformError> {
     window.run()
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use sgbr_core::worker::credentials::WorkerCredentials;
-
-    use super::{credentials_path, load_credentials};
-
-    #[test]
-    fn credentials_path_is_worker_json_beside_the_commute_store() {
-        let path = credentials_path(Path::new("/data/app/files/commutes.json"));
-        assert_eq!(path, Path::new("/data/app/files/worker.json"));
-    }
-
-    #[test]
-    fn credentials_save_then_load_round_trips_through_the_helper_path() {
-        let dir = std::env::temp_dir().join(format!("sgbr_app_creds_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store_path = dir.join("commutes.json");
-        let creds = WorkerCredentials {
-            token: "t".repeat(64),
-            device_id: "device-1".to_owned(),
-            secret_seed_b64: "c2VlZA==".to_owned(),
-            pubkey_b64: "cHVia2V5".to_owned(),
-        };
-        creds
-            .save(&credentials_path(&store_path))
-            .expect("save credentials");
-        let loaded = load_credentials(&credentials_path(&store_path))
-            .expect("credentials just saved must load");
-        assert_eq!(loaded, creds);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn load_credentials_missing_file_is_none() {
-        let path = std::env::temp_dir().join(format!(
-            "sgbr_app_creds_missing_{}/worker.json",
-            std::process::id()
-        ));
-        assert!(load_credentials(&path).is_none());
-    }
-}
-
 /// Android entry point.
 #[cfg(target_os = "android")]
 #[allow(
@@ -685,4 +620,26 @@ extern "Rust" fn android_main(app: slint::android::AndroidApp) {
     }
     android_bridge::arm_alarms();
     let _ = run_app(store_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{key_path, load_key};
+
+    /// `android/app/src/main/res/xml/*` exclude the key from backups by this
+    /// name.
+    #[test]
+    fn key_is_kept_beside_the_commute_store() {
+        assert_eq!(
+            key_path(Path::new("/data/app/files/commutes.json")),
+            Path::new("/data/app/files/account_key.json")
+        );
+    }
+
+    #[test]
+    fn a_missing_key_is_none() {
+        assert!(load_key(Path::new("/nonexistent/commutes.json")).is_none());
+    }
 }

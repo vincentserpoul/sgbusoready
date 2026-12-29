@@ -6,22 +6,24 @@
 
 Live Singapore bus arrivals for your saved commutes. Built with Rust and Slint, for desktop and Android.
 
+## Install (Android)
+
+The APK (arm64, Android 8+) is on the [releases page](https://github.com/vincentserpoul/sgbusoready/releases). To get updates too, install [Obtainium](https://obtainium.imranr.dev/) and add `https://github.com/vincentserpoul/sgbusoready`.
+
+On first launch the app asks for an LTA DataMall account key. It is free: [request one from LTA](https://datamall.lta.gov.sg/content/datamall/en/request-for-api.html), then paste it into the app.
+
 ## How it works
 
-- **App**: a Slint UI. Commutes (label, days, time window, stops) are stored on the device and never leave it.
-- **Worker**: a small axum backend that holds the LTA `DataMall` `AccountKey`, fetches arrivals once for all devices, and pushes them over Server-Sent Events.
+There is no server. The app asks LTA DataMall directly, with your own key, every 20 seconds while a commute is active. Commutes (label, days, time window, stops) and the key are stored on the device; the key is only sent to LTA and is left out of Android backups.
 
 ## Project Structure
 
 ```text
 sgbusoready/
-├── crates/
-│   ├── sgbr-core/      # Core library (LTA client, bus catalog, commutes, worker protocol)
-│   └── sgbr-worker/    # axum backend
+├── crates/sgbr-core/   # Core library (LTA client, bus catalog, commutes)
 ├── src/                # Slint app (desktop binary + Android cdylib)
 ├── ui/                 # Slint markup
 ├── android/            # Kotlin glue and Gradle project
-├── deploy/             # Worker deploy runbook and Podman quadlets
 └── Cargo.toml          # Workspace configuration
 ```
 
@@ -33,6 +35,7 @@ sgbusoready/
 - [`just`](https://github.com/casey/just)
 - [`prek`](https://github.com/j178/prek) for the git hooks
 - `cargo-nextest`, `cargo-deny`, `cargo-audit` and `cargo-machete` for `just ci`
+- For Android: `cargo-ndk`, the Android SDK and NDK, JDK 17 or 21, and their paths in `android/.env.build`
 - On Linux, `libfontconfig1-dev` and `pkg-config` for the Slint desktop build
 
 ### Common tasks
@@ -45,7 +48,16 @@ just hooks    # Run all pre-commit hooks on the whole repo
 cargo run     # Run the desktop app
 ```
 
-Run `just` with no arguments to list every recipe. The worker is deployed following [`deploy/README.md`](deploy/README.md).
+Run `just` with no arguments to list every recipe.
+
+## Releases
+
+Pushing a `vX.Y.Z` tag (cut with `just release X.Y.Z`) builds, signs and publishes the APK. Every Monday `.github/workflows/weekly-release.yml` updates `Cargo.lock`, checks the result and, if anything changed since the last release, tags a patch release the same way.
+
+One-time setup, before the first tag:
+
+1. `just android-keystore ~/sgbr-release.p12` creates the signing key. Back up the file and its password: Android only accepts updates signed with the same key.
+2. In the GitHub repository, under Settings → Environments, create `release` and add two secrets: `ANDROID_KEYSTORE_BASE64` (the output of `base64 -w0 ~/sgbr-release.p12`) and `ANDROID_KEYSTORE_PASSWORD`.
 
 ## Code Quality
 

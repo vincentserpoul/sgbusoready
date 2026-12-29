@@ -11,6 +11,8 @@
 
 # Local secrets — the LTA DataMall AccountKey must never be committed.
 *.secret
+*.p12
+*.jks
 .env
 .env.*
 

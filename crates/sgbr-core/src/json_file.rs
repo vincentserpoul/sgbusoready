@@ -1,9 +1,10 @@
 //! Crash-safe JSON files: the one load/save idiom shared by every persisted
-//! store (bus catalog, commute list, worker credentials, and the worker's
-//! device store). Saves go to a sibling temp file first and are renamed into
-//! place, so a crash mid-write can never leave a half-written file behind.
+//! store (bus catalog, commute list, account key). Saves go to a sibling temp
+//! file first and are renamed into place, so a crash mid-write can never leave
+//! a half-written file behind. Files are readable by the current user only.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
@@ -42,7 +43,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         fs::create_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
     }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes).map_err(|e| CoreError::Io(e.to_string()))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| CoreError::Io(e.to_string()))?;
     fs::rename(&tmp, path).map_err(|e| CoreError::Io(e.to_string()))
 }
 
@@ -70,6 +78,19 @@ mod tests {
             !path.with_extension("json.tmp").exists(),
             "temp file renamed away"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = tmp_path("mode");
+        save(&1_u8, &path).expect("save");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

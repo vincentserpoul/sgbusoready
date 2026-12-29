@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest commit on `main` is supported.
+Only the latest release is supported.
 
 ## Reporting a Vulnerability
 
@@ -24,8 +24,8 @@ This project follows these security practices:
 
 - **cargo-audit**: Checks against the RustSec advisory database
 - **cargo-deny**: Advisories, license compliance, banned crates and allowed sources
-- **cargo-vet**: Supply-chain audit store in `.supply-chain/`
-- **Dependabot**: Weekly grouped updates for cargo, GitHub Actions and Gradle, with a 7-day cooldown
+- **Weekly release**: Updates `Cargo.lock`, skipping versions younger than 3 days
+- **Dependabot**: Weekly grouped updates for GitHub Actions and Gradle, with a 7-day cooldown
 
 ### Code Quality
 
@@ -37,7 +37,8 @@ This project follows these security practices:
 
 - **Gitleaks**: Secret detection as a pre-commit hook and in CI
 - No secrets stored in the repository
-- The LTA `DataMall` `AccountKey` and the worker admin token are injected at runtime and never baked into the app or the container image
+- The app ships without an LTA key. Each user enters their own; it is stored in app-private storage (mode 0600), excluded from Android backups, redacted from debug output and only sent to LTA over HTTPS
+- The APK signing key lives in the `release` GitHub environment
 
 ### CI/CD
 

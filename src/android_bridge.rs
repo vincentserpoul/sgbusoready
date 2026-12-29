@@ -36,7 +36,7 @@ use sgbr_core::commute::store::CommuteStore;
 use sgbr_core::lta::arrival::StopArrivals;
 
 use crate::feed::feed;
-use crate::{WORKER_URL, credentials_path, load_credentials};
+use crate::load_key;
 
 /// Initialise logcat logging (tag `sgbr`). Idempotent — safe to call from any
 /// entry point (the activity, the service's JNI calls), so logs work whichever
@@ -64,50 +64,37 @@ fn store_path(files_dir: &str) -> PathBuf {
 
 /// Render the Live Update body across all active commutes: one line per distinct
 /// stop (union of tracked buses), time-first with buses bracketed. Empty string
-/// => nothing active (caller stops the service). Backed by the process-global
-/// [`crate::feed::ArrivalsFeed`] — the same worker-fed cache the desktop app
-/// reads from — rather than a direct LTA fetch.
+/// => nothing to show (caller stops the service). Reads the same process-global
+/// [`crate::feed::ArrivalsFeed`] as the app's list.
 fn render_active(files_dir: &str, now: OffsetDateTime) -> String {
     let path = store_path(files_dir);
     let store = CommuteStore::load(&path).unwrap_or_default();
     let plans = active_stop_plans(&store.commutes, now);
-    if plans.is_empty() {
-        // Nothing active: tell the feed so its stream thread exits, and stop
-        // the service (empty string) as before.
-        feed().set_plans(vec![], None, WORKER_URL);
+    let key = load_key(&path);
+    feed().set_plans(&plans, key.as_ref());
+    if plans.is_empty() || key.is_none() {
         return String::new();
     }
-    let Some(creds) = load_credentials(&credentials_path(&path)) else {
-        // No worker credentials yet (unregistered device): no notification,
-        // but still clear the feed's plan so its stream thread exits.
-        feed().set_plans(vec![], None, WORKER_URL);
-        return String::new();
-    };
-    feed().set_plans(plans.clone(), Some(&creds), WORKER_URL);
-    // Cold-start grace: give the stream a moment to deliver its first
-    // snapshot so the very first render isn't "no buses" across the board.
-    // The bool result is ignored — proceed either way.
+    // Give the first poll a moment, so the first render isn't "no buses"
+    // across the board. Proceed either way.
     let _ = feed().wait_first(Duration::from_secs(3));
-    if feed().auth_rejected() {
-        // The worker rejected our token (device revoked): no notification;
-        // the app's UI drops the dead credentials and asks for a new invite.
+    if feed().key_rejected() {
+        // The app asks for a new key next time it is opened.
         return String::new();
     }
-    // Plans already carry the per-stop union of tracked buses, and the
-    // worker's SSE frames are filtered to exactly the services requested in
-    // the stream query (built from these same plans via `stream_query`), so
-    // `items_for` needs no extra per-commute filtering here (unlike the
-    // desktop list rows, which re-filter a shared snapshot down to each
-    // individual commute's bus set).
     let stops: Vec<StopArrivals> = plans
         .iter()
         .map(|plan| StopArrivals {
             code: plan.code.clone(),
             name: plan.name.clone(),
-            items: feed().items_for(&plan.code),
+            items: feed().items_for(&plan.code, &plan.buses, now),
         })
         .collect();
-    format_active_notification(&stops)
+    let mut body = format_active_notification(&stops);
+    if feed().is_offline() {
+        body.push_str("\nCan't reach LTA, retrying");
+    }
+    body
 }
 
 /// Re-arm the next boundary alarm via `AlarmScheduler.arm(context)`.
@@ -230,6 +217,33 @@ fn show_time_picker_inner(tag: &str, hour: i32, minute: i32) -> Result<(), JniEr
 pub fn show_time_picker(tag: &str, hour: i32, minute: i32) {
     if let Err(e) = show_time_picker_inner(tag, hour, minute) {
         log::error!("jni: show time picker failed: {e:?}");
+    }
+}
+
+fn open_url_inner(url: &str) -> Result<(), JniError> {
+    let ctx = ndk_context::android_context();
+    // SAFETY: ndk-context holds the process JavaVM, valid for the process life.
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) };
+    vm.attach_current_thread(|env| {
+        // SAFETY: ndk-context holds a running Context jobject (the Application).
+        let context = unsafe { JObject::from_raw(env, ctx.context().cast()) };
+        let opener = env.load_class(jni_str!("com.sgbuscommute.UrlOpener"))?;
+        let jurl = env.new_string(url)?;
+        env.call_static_method(
+            &opener,
+            jni_str!("open"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+            &[JValue::Object(&context), JValue::Object(&jurl)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Open `url` in the browser. Slint's `Platform.open-url` does nothing on
+/// Android.
+pub fn open_url(url: &str) {
+    if let Err(e) = open_url_inner(url) {
+        log::error!("jni: open url failed: {e:?}");
     }
 }
 

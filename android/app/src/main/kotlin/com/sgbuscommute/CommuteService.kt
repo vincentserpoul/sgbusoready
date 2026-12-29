@@ -13,7 +13,7 @@ import androidx.core.app.NotificationCompat
 /**
  * Foreground service that refreshes the commute Live Update every ~15s while at
  * least one commute window is open, then stops itself. The blocking LTA fetch
- * runs on a worker thread (never the main thread → no ANR).
+ * runs on a background thread (never the main thread → no ANR).
  */
 class CommuteService : Service() {
     @Volatile private var running = false
@@ -55,7 +55,7 @@ class CommuteService : Service() {
             .setContentTitle(title)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentText(text.substringBefore('\n'))
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_bus)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             // Android 16 Live Update: surface as a status-bar/lock-screen chip.
@@ -86,6 +86,14 @@ class CommuteService : Service() {
     override fun onDestroy() {
         running = false
         worker?.interrupt()
+    }
+
+    /**
+     * Android 15+ allows a dataSync service 6 hours a day, then calls this and
+     * crashes the app if the service doesn't stop.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

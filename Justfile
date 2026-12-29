@@ -1,8 +1,3 @@
-# GHCR image ref for the worker container (deploy/README.md step 4: adjust
-# the owner if you publish to a different GHCR namespace, and keep it in sync
-# with Image= in deploy/sgbr-worker.container).
-worker_image := "ghcr.io/vincentserpoul/sgbr-worker:latest"
-
 # Default recipe: list all available recipes
 default:
     @just --list
@@ -48,7 +43,7 @@ check-ios:
     cargo check -p sgbr-core --target aarch64-apple-ios
 
 # Build the Android cdylib into android/app/src/main/jniLibs (arm64-v8a).
-# Sources android/.env.build for SDK/NDK/ANDROID_JAR and the LTA key. Uses --lib
+# Sources android/.env.build for SDK/NDK/ANDROID_JAR. Uses --lib
 # to skip the desktop bin, which can't link Skia's `stdout` reference on Android.
 build-android:
     #!/usr/bin/env bash
@@ -73,36 +68,36 @@ run-android: build-android
     adb install -r android/app/build/outputs/apk/debug/app-debug.apk
     adb shell am start -n com.sgbuscommute/.MainActivity
 
-# Run the worker locally against real LTA (needs .env: LTA_API_ACCOUNT_KEY)
-run-worker:
-    #!/usr/bin/env bash
-    set -euo pipefail; set -a; source .env; set +a
-    SGBR_ADMIN_TOKEN=${SGBR_ADMIN_TOKEN:-dev-admin} SGBR_DATA_DIR=target/worker-data \
-      cargo run -p sgbr-worker -- serve
-
-worker-invite:
-    SGBR_ADMIN_TOKEN=${SGBR_ADMIN_TOKEN:-dev-admin} cargo run -p sgbr-worker -- invite new
-
-# Static ARM binary for the Oracle VM (one-time on the dev machine:
-# `rustup target add aarch64-unknown-linux-musl`, `cargo install cargo-zigbuild`,
-# and `zig` via your package manager, e.g. `pacman -S zig`).
-build-worker-arm:
-    cargo zigbuild -p sgbr-worker --release --target aarch64-unknown-linux-musl
-
-# Build the scratch image (needs build-worker-arm first). Stages the release
-# binary into a throwaway build context (crates/sgbr-worker/Containerfile
-# expects the binary at the context root) so nothing is written into the repo.
-build-worker-image: build-worker-arm
+# Assemble the release APK. Signed when SGBR_KEYSTORE and SGBR_KEYSTORE_PASSWORD are set.
+release-android:
     #!/usr/bin/env bash
     set -euo pipefail
-    ctx=$(mktemp -d)
-    trap 'rm -rf "$ctx"' EXIT
-    cp target/aarch64-unknown-linux-musl/release/sgbr-worker "$ctx/sgbr-worker"
-    podman build --arch arm64 -t {{ worker_image }} -f crates/sgbr-worker/Containerfile "$ctx"
+    [ ! -f android/.env.build ] || source android/.env.build
+    cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release --locked --lib
+    ./android/gradlew -p android assembleRelease
 
-# Push the built image to GHCR (⚑ `podman login ghcr.io` first).
-push-worker-image:
-    podman push {{ worker_image }}
+# Create the APK signing key (once). Back it up: Android only updates an app signed with the same key.
+android-keystore FILE:
+    keytool -genkeypair -keystore {{ FILE }} -storetype PKCS12 -alias sgbr \
+        -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=SG Bus Ready"
+
+# Fetch one stop's live arrivals (LTA_ACCOUNT_KEY in .env)
+live-fetch STOP="83139":
+    set -a && . ./.env && set +a && cargo run -q -p sgbr-core --example live_fetch -- {{ STOP }}
+
+# Cut a release: bump the version, commit, and tag (push the tag to publish the APK)
+release VERSION:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    V="{{ VERSION }}"; V="${V#v}"
+    [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version '$V'"; exit 1; }
+    [ -z "$(git status --porcelain)" ] || { echo "Working tree is not clean."; exit 1; }
+    sed -i -E "0,/^version = \"[^\"]+\"$/s//version = \"$V\"/" Cargo.toml
+    cargo update --workspace --quiet
+    git add Cargo.toml Cargo.lock
+    git commit -m "chore(release): v$V"
+    git tag -a "v$V" -m "SG Bus Ready v$V"
+    echo "Push it to publish: git push origin main v$V"
 
 # Run all tests with nextest
 test:
@@ -139,10 +134,6 @@ deny:
 # Detect unused dependencies
 machete:
     cargo machete
-
-# Supply-chain audit (cargo-vet)
-vet:
-    cargo vet
 
 # Run code coverage with llvm-cov
 coverage:

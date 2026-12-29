@@ -6,9 +6,5 @@
 )]
 
 fn main() {
-    // `lib.rs` bakes the worker base URL in via `option_env!`, which the
-    // compiler does NOT otherwise treat as a build input — without this, changing
-    // it won't trigger a rebuild of the crate that reads it.
-    println!("cargo:rerun-if-env-changed=SGBR_WORKER_URL");
     slint_build::compile("ui/app.slint").expect("slint compile");
 }

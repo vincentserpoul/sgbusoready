@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: never copy the LTA account key off the device. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="account_key.json" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="account_key.json" />
+    </device-transfer>
+</data-extraction-rules>

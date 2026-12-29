@@ -3,9 +3,7 @@
 #
 # Detects secrets, API keys, passwords in code.
 #
-# NOTE: the LTA DataMall AccountKey will be embedded in the app for the MVP
-# (no backend). Keep the real key OUT of git — load it from an untracked file
-# or build-time env, never hard-coded — so this scanner stays meaningful.
+# NOTE: the app ships without an LTA key; each user enters their own.
 
 title = "sgbusoready gitleaks config"
 

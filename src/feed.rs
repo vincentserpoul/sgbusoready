@@ -1,422 +1,386 @@
-//! Process-global arrivals feed: one long-lived SSE connection to the worker,
-//! fanned out to every stop the active commutes care about. `rows.rs` reads
-//! the latest per-stop snapshot synchronously (no network on the UI thread);
-//! this module owns the background stream thread that keeps it warm.
+//! Process-global arrivals feed: one background thread that polls LTA for every
+//! stop the active commutes care about. The UI and the Android notification
+//! read the latest responses synchronously (no network on the UI thread).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use sgbr_core::commute::schedule::StopPlan;
-use sgbr_core::lta::arrival::ArrivalItem;
-use sgbr_core::worker::client::{StreamExit, WorkerConfig, run_stream};
-use sgbr_core::worker::credentials::WorkerCredentials;
-use sgbr_core::worker::protocol::{StopUpdate, stream_query};
+use sgbr_core::error::CoreError;
+use sgbr_core::lta::account_key::AccountKey;
+use sgbr_core::lta::arrival::{ArrivalItem, arrival_items};
+use sgbr_core::lta::client::LtaClient;
+use sgbr_core::lta::model::BusArrivalResponse;
+use time::OffsetDateTime;
 
-/// Backoff cap for reconnect attempts (seconds).
-const MAX_BACKOFF_SECS: u64 = 60;
+/// How often `DataMall` refreshes its bus arrivals; polling faster is waste.
+const POLL_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Process-global arrivals cache, fed by one background SSE stream thread.
+type Fetch = Box<dyn Fn(&AccountKey, &str) -> Result<BusArrivalResponse, CoreError> + Send + Sync>;
+
+/// Everything the feed knows, behind one lock so the thread's lifecycle, the
+/// plan and the results can never disagree.
+#[derive(Default)]
+struct State {
+    /// Stops to poll. Empty when no commute is active.
+    stops: Vec<String>,
+    key: Option<AccountKey>,
+    /// The key `DataMall` last answered with `401`. Not used again until it is
+    /// re-entered or replaced.
+    rejected: Option<AccountKey>,
+    /// Bumped whenever `stops` or `key` changes, to restart the poll cycle.
+    generation: u64,
+    /// Whether the polling thread is alive.
+    running: bool,
+    /// Whether every stop has been tried since the last `generation` bump.
+    polled: bool,
+    /// Whether the last request failed.
+    offline: bool,
+    responses: HashMap<String, BusArrivalResponse>,
+}
+
+/// Process-global arrivals cache, fed by one background polling thread.
 #[allow(
     missing_debug_implementations,
-    reason = "listeners are boxed closures, which cannot derive Debug"
+    reason = "holds boxed closures, which cannot derive Debug"
 )]
 pub struct ArrivalsFeed {
-    /// Latest arrival items per stop code (union of every tracked bus there).
-    snapshots: Mutex<HashMap<String, Vec<ArrivalItem>>>,
-    /// Bumped on every `set_plans` call whose normalized plan actually
-    /// changes (or whose thread needs restarting); the stream thread checks
-    /// this to know when to reconnect with a fresh query or exit.
-    generation: AtomicU64,
-    /// The desired subscription set, normalized for stable diffing.
-    plans: Mutex<Vec<StopPlan>>,
-    /// Whether the background stream thread is currently alive.
-    running: AtomicBool,
-    /// Whether any snapshot has ever arrived (for a cold-start wait).
-    first: Mutex<bool>,
-    first_cv: Condvar,
-    /// Change notifications, fired (on the stream thread) after every
-    /// applied update and when the worker rejects the token.
+    state: Mutex<State>,
+    changed: Condvar,
+    fetch: Fetch,
+    /// Called on the polling thread whenever there is something new to show.
     listeners: Mutex<Vec<Box<dyn Fn() + Send>>>,
-    /// The bearer token the worker last answered with `401`/`403` (device
-    /// revoked). No stream is started with it again; presenting a different
-    /// token (a fresh registration) clears it.
-    rejected_token: Mutex<Option<String>>,
 }
 
 /// The single process-wide feed instance.
 pub fn feed() -> &'static ArrivalsFeed {
     static FEED: OnceLock<ArrivalsFeed> = OnceLock::new();
-    FEED.get_or_init(ArrivalsFeed::new)
-}
-
-/// Sort stops by code and dedup+sort each stop's buses, so two plan lists
-/// describing the same desired subscriptions in a different order compare
-/// equal.
-fn normalize(mut plans: Vec<StopPlan>) -> Vec<StopPlan> {
-    for plan in &mut plans {
-        plan.buses.sort();
-        plan.buses.dedup();
-    }
-    plans.sort_by(|a, b| a.code.cmp(&b.code));
-    plans
+    FEED.get_or_init(|| {
+        let client = LtaClient::default();
+        ArrivalsFeed::new(Box::new(move |key, code| client.arrivals(key, code)))
+    })
 }
 
 impl ArrivalsFeed {
-    fn new() -> Self {
+    fn new(fetch: Fetch) -> Self {
         Self {
-            snapshots: Mutex::new(HashMap::new()),
-            generation: AtomicU64::new(0),
-            plans: Mutex::new(Vec::new()),
-            running: AtomicBool::new(false),
-            first: Mutex::new(false),
-            first_cv: Condvar::new(),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            fetch,
             listeners: Mutex::new(Vec::new()),
-            rejected_token: Mutex::new(None),
         }
     }
 
-    fn lock_snapshots(&self) -> MutexGuard<'_, HashMap<String, Vec<ArrivalItem>>> {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_plans(&self) -> MutexGuard<'_, Vec<StopPlan>> {
-        self.plans.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lock_first(&self) -> MutexGuard<'_, bool> {
-        self.first.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lock_listeners(&self) -> MutexGuard<'_, Vec<Box<dyn Fn() + Send>>> {
-        self.listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lock_rejected(&self) -> MutexGuard<'_, Option<String>> {
-        self.rejected_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// True once the worker has rejected the current credentials (`401`/`403`
-    /// on the stream) and no newer token has been presented since. The UI
-    /// uses this to drop the dead credentials and return to the invite screen.
-    pub fn auth_rejected(&self) -> bool {
-        self.lock_rejected().is_some()
-    }
-
-    /// Whether `token` is the one the worker rejected. A different token
-    /// clears the rejection (the device re-registered).
-    fn is_rejected(&self, token: &str) -> bool {
-        let mut rejected = self.lock_rejected();
-        match rejected.as_deref() {
-            Some(bad) if bad == token => true,
-            Some(_) => {
-                *rejected = None;
-                false
-            }
-            None => false,
+    /// Set what to poll and with which key. Cheap to call repeatedly: nothing
+    /// happens unless something changed. Starts the polling thread when there
+    /// is something to poll; the thread exits by itself when there isn't.
+    pub fn set_plans(&'static self, plans: &[StopPlan], key: Option<&AccountKey>) {
+        let mut stops: Vec<String> = plans.iter().map(|p| p.code.clone()).collect();
+        stops.sort();
+        stops.dedup();
+        let mut state = self.lock();
+        let key = key.filter(|k| state.rejected.as_ref() != Some(*k)).cloned();
+        if key.is_some() {
+            state.rejected = None;
+        }
+        if state.stops != stops || state.key != key {
+            state.responses.retain(|code, _| stops.contains(code));
+            state.stops = stops;
+            state.key = key;
+            state.generation = state.generation.wrapping_add(1);
+            state.polled = false;
+            state.offline = false;
+            self.changed.notify_all();
+        }
+        if !state.running && !state.stops.is_empty() && state.key.is_some() {
+            state.running = true;
+            drop(state);
+            std::thread::spawn(move || self.run());
         }
     }
 
-    /// Update the desired subscription set. A no-op if the normalized plan
-    /// is unchanged and the stream thread's state is already consistent with
-    /// it (running when there's something to track, absent when there's
-    /// nothing, no credentials yet, or only rejected ones). Otherwise stores
-    /// the new plan, bumps `generation` so any live stream thread reconnects
-    /// with a fresh query, and — if there's something to track and usable
-    /// credentials are available — spawns the stream thread when one isn't
-    /// already running.
-    pub fn set_plans(
-        &'static self,
-        plans: Vec<StopPlan>,
-        creds: Option<&WorkerCredentials>,
-        base_url: &str,
-    ) {
-        let normalized = normalize(plans);
-        // `None` when there is nothing usable to stream with.
-        let creds = creds.filter(|c| !self.is_rejected(&c.token));
-        let unchanged = *self.lock_plans() == normalized;
-        let already_running = self.running.load(Ordering::Acquire);
-        let thread_state_consistent = normalized.is_empty() || already_running || creds.is_none();
-        if unchanged && thread_state_consistent {
-            return;
-        }
-        let is_empty = normalized.is_empty();
-        *self.lock_plans() = normalized;
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if is_empty {
-            return;
-        }
-        let Some(creds) = creds else {
-            return;
-        };
-        if self.running.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let cfg = WorkerConfig {
-            base_url: base_url.to_owned(),
-            token: creds.token.clone(),
-        };
-        std::thread::spawn(move || self.run_loop(&cfg));
-    }
-
-    /// The background stream loop: reconnects on plan changes, backs off on
-    /// disconnects, exits once the plan goes empty or the token is rejected.
-    fn run_loop(&'static self, cfg: &WorkerConfig) {
-        let mut backoff_secs: u64 = 1;
+    /// Poll until there is nothing left to poll or the key is rejected.
+    fn run(&self) {
         loop {
-            let my_gen = self.generation.load(Ordering::SeqCst);
-            let plans = self.lock_plans().clone();
-            if plans.is_empty() {
-                self.running.store(false, Ordering::Release);
-                // A `set_plans` that stored a non-empty plan between the read
-                // above and that store saw `running == true` and did not
-                // spawn — so reclaim this thread instead of leaving the plan
-                // orphaned until some later `set_plans` call notices.
-                if self.lock_plans().is_empty() || self.running.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                continue;
-            }
-            let query = stream_query(&plans);
-            let mut got_update = false;
-            let exit = run_stream(cfg, &query, &self.generation, my_gen, |update| {
-                got_update = true;
-                self.apply_update(update);
-            });
-            match exit {
-                StreamExit::PlanChanged => {
-                    backoff_secs = 1;
-                }
-                StreamExit::Unauthorized => {
-                    // Retrying with the same token can never succeed: record
-                    // it (so `set_plans` won't respawn with it), stop, and let
-                    // listeners surface the revocation.
-                    *self.lock_rejected() = Some(cfg.token.clone());
-                    self.running.store(false, Ordering::Release);
-                    self.notify_listeners();
-                    return;
-                }
-                StreamExit::Disconnected => {
-                    if got_update {
-                        backoff_secs = 1;
+            let (stops, key, generation) = {
+                let mut state = self.lock();
+                match state.key.clone() {
+                    Some(key) if !state.stops.is_empty() => {
+                        (state.stops.clone(), key, state.generation)
                     }
-                    self.sleep_backoff(backoff_secs, my_gen);
-                    backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                    _ => {
+                        state.running = false;
+                        return;
+                    }
                 }
+            };
+            for code in &stops {
+                let result = (self.fetch)(&key, code);
+                let mut state = self.lock();
+                if state.generation != generation {
+                    break;
+                }
+                match result {
+                    Ok(response) => {
+                        state.offline = false;
+                        state.responses.insert(code.clone(), response);
+                    }
+                    Err(CoreError::Unauthorized) => {
+                        state.rejected = state.key.take();
+                        state.polled = true;
+                        state.running = false;
+                        drop(state);
+                        self.changed.notify_all();
+                        self.notify_listeners();
+                        return;
+                    }
+                    Err(_) => state.offline = true,
+                }
+                drop(state);
+                self.notify_listeners();
             }
-        }
-    }
-
-    /// Sleep up to `secs`, in <=1s slices, abandoning early the moment
-    /// `generation` moves past `baseline_gen` (a plan change or empty-out).
-    fn sleep_backoff(&self, secs: u64, baseline_gen: u64) {
-        let mut remaining = secs;
-        while remaining > 0 {
-            if self.generation.load(Ordering::SeqCst) != baseline_gen {
-                return;
+            let mut state = self.lock();
+            if state.generation == generation {
+                state.polled = true;
             }
-            let slice = remaining.min(1);
-            std::thread::sleep(Duration::from_secs(slice));
-            remaining -= slice;
+            self.changed.notify_all();
+            drop(
+                self.changed
+                    .wait_timeout_while(state, POLL_INTERVAL, |s| s.generation == generation)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         }
-    }
-
-    /// Apply one stop's update: store the snapshot, mark the first-arrival
-    /// gate open, and notify listeners.
-    fn apply_update(&self, update: StopUpdate) {
-        self.lock_snapshots().insert(update.code, update.items);
-        *self.lock_first() = true;
-        self.first_cv.notify_all();
-        self.notify_listeners();
     }
 
     fn notify_listeners(&self) {
-        for listener in self.lock_listeners().iter() {
+        for listener in self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             listener();
         }
     }
 
-    /// The latest snapshot for `code` (empty if never seen).
-    pub fn items_for(&self, code: &str) -> Vec<ArrivalItem> {
-        self.lock_snapshots().get(code).cloned().unwrap_or_default()
+    /// Upcoming arrivals at `code` for the `tracked` buses. Counted down from
+    /// the last response, so they stay right between polls and while offline.
+    pub fn items_for(
+        &self,
+        code: &str,
+        tracked: &[String],
+        now: OffsetDateTime,
+    ) -> Vec<ArrivalItem> {
+        self.lock()
+            .responses
+            .get(code)
+            .map_or_default(|response| arrival_items(tracked, response, now))
     }
 
-    /// Block up to `timeout` for the first-ever snapshot to arrive; `true` if
-    /// one has (or arrives in time), `false` on timeout. Used by the Android
-    /// bridge's cold-start render (`android_bridge::render_active`).
+    /// Whether `DataMall` rejected the current key.
+    pub fn key_rejected(&self) -> bool {
+        self.lock().rejected.is_some()
+    }
+
+    /// Forget a rejection, because `DataMall` has just accepted a key.
+    pub fn clear_rejection(&self) {
+        self.lock().rejected = None;
+    }
+
+    /// Whether the last request to `DataMall` failed.
+    pub fn is_offline(&self) -> bool {
+        self.lock().offline
+    }
+
+    /// Wait up to `timeout` for the first round of requests to finish, so the
+    /// Android notification's first render has something to show.
     #[cfg_attr(
         not(any(test, target_os = "android")),
         allow(dead_code, reason = "only the Android bridge calls this")
     )]
     pub fn wait_first(&self, timeout: Duration) -> bool {
-        let first = self.lock_first();
-        if *first {
-            return true;
-        }
-        let result = self
-            .first_cv
-            .wait_timeout_while(first, timeout, |done| !*done);
-        let (guard, _) = result.unwrap_or_else(PoisonError::into_inner);
-        *guard
+        self.changed
+            .wait_timeout_while(self.lock(), timeout, |s| !s.polled)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .polled
     }
 
-    /// Register a change listener, called (on the stream thread) after every
-    /// applied update.
+    /// Register a change listener, called on the polling thread.
     pub fn add_listener(&self, listener: impl Fn() + Send + 'static) {
-        self.lock_listeners().push(Box::new(listener));
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(listener));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use sgbr_core::commute::schedule::StopPlan;
-    use sgbr_core::worker::protocol::StopUpdate;
+    use sgbr_core::error::CoreError;
+    use sgbr_core::lta::account_key::AccountKey;
+    use sgbr_core::lta::model::{BusArrivalResponse, NextBus, Service};
+    use time::macros::datetime;
 
     use super::ArrivalsFeed;
 
-    fn plan(code: &str, buses: &[&str]) -> StopPlan {
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn plan(code: &str) -> StopPlan {
         StopPlan {
             code: code.to_owned(),
             name: String::new(),
-            buses: buses.iter().map(|b| (*b).to_owned()).collect(),
+            buses: vec!["15".to_owned()],
         }
     }
 
-    /// A fresh, independent instance for each test (not the process-global
-    /// `feed()` singleton, which would leak state across parallel tests) —
-    /// leaked to get the `'static` lifetime `set_plans` requires for its
-    /// spawned-thread path, even though these tests never exercise it
-    /// (creds is always `None`).
-    fn fresh() -> &'static ArrivalsFeed {
-        Box::leak(Box::new(ArrivalsFeed::new()))
+    fn key(raw: &str) -> AccountKey {
+        AccountKey::parse(raw).expect("usable key")
     }
 
-    #[test]
-    fn identical_plans_do_not_bump_generation() {
-        let feed = fresh();
-        feed.set_plans(vec![plan("83139", &["15"])], None, "http://example.invalid");
-        let gen_after_first = feed.generation.load(Ordering::SeqCst);
-        feed.set_plans(vec![plan("83139", &["15"])], None, "http://example.invalid");
-        assert_eq!(feed.generation.load(Ordering::SeqCst), gen_after_first);
-    }
-
-    #[test]
-    fn reordered_equivalent_plans_do_not_bump_generation() {
-        let feed = fresh();
-        feed.set_plans(
-            vec![plan("83139", &["15", "14"]), plan("83141", &["16"])],
-            None,
-            "http://example.invalid",
-        );
-        let gen_after_first = feed.generation.load(Ordering::SeqCst);
-        feed.set_plans(
-            vec![plan("83141", &["16"]), plan("83139", &["14", "15"])],
-            None,
-            "http://example.invalid",
-        );
-        assert_eq!(feed.generation.load(Ordering::SeqCst), gen_after_first);
-    }
-
-    #[test]
-    fn changed_plans_bump_generation() {
-        let feed = fresh();
-        feed.set_plans(vec![plan("83139", &["15"])], None, "http://example.invalid");
-        let gen_after_first = feed.generation.load(Ordering::SeqCst);
-        feed.set_plans(
-            vec![plan("83139", &["15", "16"])],
-            None,
-            "http://example.invalid",
-        );
-        assert!(feed.generation.load(Ordering::SeqCst) > gen_after_first);
-    }
-
-    #[test]
-    fn emptying_the_plan_still_bumps_generation() {
-        let feed = fresh();
-        feed.set_plans(vec![plan("83139", &["15"])], None, "http://example.invalid");
-        let gen_after_first = feed.generation.load(Ordering::SeqCst);
-        feed.set_plans(vec![], None, "http://example.invalid");
-        assert!(feed.generation.load(Ordering::SeqCst) > gen_after_first);
-    }
-
-    #[test]
-    fn rejected_token_blocks_respawn_until_a_new_token_appears() {
-        use sgbr_core::worker::credentials::WorkerCredentials;
-        let feed = fresh();
-        let creds = |token: &str| WorkerCredentials {
-            token: token.to_owned(),
-            device_id: "d".to_owned(),
-            secret_seed_b64: String::new(),
-            pubkey_b64: String::new(),
+    /// Bus 15 arrives at `code` at 08:18.
+    fn response(code: &str) -> BusArrivalResponse {
+        let bus = |time: &str| NextBus {
+            estimated_arrival: time.to_owned(),
         };
-        *feed.lock_rejected() = Some("dead".to_owned());
-        assert!(feed.auth_rejected());
+        BusArrivalResponse {
+            bus_stop_code: code.to_owned(),
+            services: vec![Service {
+                service_no: "15".to_owned(),
+                next_bus: bus("2026-06-21T08:18:00+08:00"),
+                next_bus2: bus(""),
+                next_bus3: bus(""),
+            }],
+        }
+    }
 
-        // Same token: treated like "no credentials" — no thread, no respawn.
-        feed.set_plans(
-            vec![plan("83139", &["15"])],
-            Some(&creds("dead")),
-            "http://example.invalid",
-        );
-        assert!(feed.auth_rejected());
-        assert!(!feed.running.load(Ordering::SeqCst));
+    /// An independent feed (not the process-global one), leaked for the
+    /// `'static` lifetime `set_plans` needs. Also returns its request counter.
+    fn feed_with(
+        fetch: impl Fn(&AccountKey, &str) -> Result<BusArrivalResponse, CoreError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (&'static ArrivalsFeed, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let feed = Box::leak(Box::new(ArrivalsFeed::new(Box::new(move |key, code| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            fetch(key, code)
+        }))));
+        (feed, calls)
+    }
 
-        // A fresh token clears the rejection (and would spawn a stream; the
-        // URL is unresolvable so the thread exits on its own).
-        feed.set_plans(
-            vec![plan("83139", &["15"])],
-            Some(&creds("fresh")),
-            "http://example.invalid",
-        );
-        assert!(!feed.auth_rejected());
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < WAIT, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
-    fn items_for_unknown_stop_is_empty() {
-        let feed = fresh();
-        assert_eq!(feed.items_for("nope").len(), 0);
+    fn arrivals_count_down_without_another_request() {
+        let (feed, calls) = feed_with(|_, code| Ok(response(code)));
+        feed.set_plans(&[plan("83139")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        let minutes = |now| {
+            feed.items_for("83139", &["15".to_owned()], now)
+                .first()
+                .map(|item| item.minutes)
+        };
+        assert_eq!(minutes(datetime!(2026-06-21 08:10 +8)), Some(8));
+        assert_eq!(minutes(datetime!(2026-06-21 08:15 +8)), Some(3));
+        assert_eq!(minutes(datetime!(2026-06-21 08:20 +8)), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn wait_first_times_out_without_a_snapshot() {
-        let feed = fresh();
+    fn the_same_plan_in_another_order_does_not_poll_again() {
+        let (feed, calls) = feed_with(|_, code| Ok(response(code)));
+        feed.set_plans(&[plan("1"), plan("2")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        feed.set_plans(&[plan("2"), plan("1")], Some(&key("k")));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_changed_plan_polls_at_once_and_forgets_old_stops() {
+        let (feed, _) = feed_with(|_, code| Ok(response(code)));
+        feed.set_plans(&[plan("1")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        feed.set_plans(&[plan("2")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        let now = datetime!(2026-06-21 08:10 +8);
+        assert_eq!(feed.items_for("1", &["15".to_owned()], now).len(), 0);
+        assert_eq!(feed.items_for("2", &["15".to_owned()], now).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_plan_stops_the_thread() {
+        let (feed, _) = feed_with(|_, code| Ok(response(code)));
+        feed.set_plans(&[plan("1")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        feed.set_plans(&[], Some(&key("k")));
+        wait_until("the thread has stopped", || !feed.lock().running);
+    }
+
+    #[test]
+    fn a_rejected_key_is_not_retried_until_it_is_accepted_again() {
+        let (feed, calls) = feed_with(|_, _| Err(CoreError::Unauthorized));
+        feed.set_plans(&[plan("1"), plan("2")], Some(&key("bad")));
+        assert!(feed.wait_first(WAIT));
+        wait_until("the thread has stopped", || !feed.lock().running);
+        assert!(feed.key_rejected());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        feed.set_plans(&[plan("1"), plan("2")], Some(&key("bad")));
+        assert!(feed.key_rejected());
+        assert!(!feed.lock().running);
+
+        feed.clear_rejection();
+        feed.set_plans(&[plan("1")], Some(&key("bad")));
+        wait_until("it has polled again", || calls.load(Ordering::SeqCst) == 2);
+    }
+
+    #[test]
+    fn failures_report_offline_and_end_the_first_wait() {
+        let (feed, _) = feed_with(|_, _| Err(CoreError::Http("down".to_owned())));
+        feed.set_plans(&[plan("1")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        assert!(feed.is_offline());
+        assert!(!feed.key_rejected());
+    }
+
+    #[test]
+    fn listeners_hear_about_every_response() {
+        let (feed, _) = feed_with(|_, code| Ok(response(code)));
+        let heard = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&heard);
+        feed.add_listener(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        feed.set_plans(&[plan("1"), plan("2")], Some(&key("k")));
+        assert!(feed.wait_first(WAIT));
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn nothing_is_polled_without_a_key() {
+        let (feed, calls) = feed_with(|_, code| Ok(response(code)));
+        feed.set_plans(&[plan("1")], None);
         assert!(!feed.wait_first(Duration::from_millis(50)));
-    }
-
-    #[test]
-    fn wait_first_returns_true_once_signaled_from_another_thread() {
-        let feed = fresh();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            feed.apply_update(StopUpdate {
-                code: "83139".to_owned(),
-                items: Vec::new(),
-            });
-        });
-        assert!(feed.wait_first(Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn listener_is_called_on_snapshot_update() {
-        let feed = fresh();
-        let called = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&called);
-        feed.add_listener(move || flag.store(true, Ordering::SeqCst));
-        feed.apply_update(StopUpdate {
-            code: "83139".to_owned(),
-            items: Vec::new(),
-        });
-        assert!(called.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

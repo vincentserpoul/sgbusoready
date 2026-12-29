@@ -6,4 +6,3 @@ pub mod commute;
 pub mod error;
 pub mod json_file;
 pub mod lta;
-pub mod worker;

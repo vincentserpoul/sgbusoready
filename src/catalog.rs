@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use time::OffsetDateTime;
 
+use sgbr_core::bus_catalog::fetch::fetch_catalog;
 use sgbr_core::bus_catalog::model::BusCatalog;
 use sgbr_core::bus_catalog::search::search as catalog_search;
 use sgbr_core::bus_catalog::store as catalog_store;
-use sgbr_core::worker::client::{WorkerConfig, fetch_catalog};
+use sgbr_core::lta::client::LtaClient;
 
-use crate::{AppWindow, StopResult, WORKER_URL, credentials_path, load_credentials, now_sgt};
+use crate::{AppWindow, StopResult, load_key, now_sgt};
 
 /// Catalog is shared with a background refresh thread, so it's `Arc<Mutex>`.
 pub type Catalog = Arc<Mutex<Option<BusCatalog>>>;
@@ -57,13 +58,12 @@ pub fn refresh_search(window: &AppWindow, catalog: &Catalog) {
     window.set_catalog_loading(with_catalog(catalog, |c| c.is_none()));
 }
 
-/// If the catalog is missing or stale (and worker credentials are available),
-/// fetch a fresh one from the worker on a background thread, persist it, swap
-/// it in, and refresh the UI. Cheap to call repeatedly: it returns at once
-/// when nothing is needed or a fetch is already in flight, so the 15s timer
-/// retries a failed fetch (worker still warming up, no signal) for free.
+/// If the catalog is missing or stale (and there is an account key), fetch a
+/// fresh one on a background thread, persist it, swap it in, and refresh the
+/// UI. Cheap to call repeatedly: it returns at once when nothing is needed or a
+/// fetch is already in flight, so the 15s timer retries a failed fetch.
 pub fn spawn_refresh_if_stale(catalog: &Catalog, window: &AppWindow, store_path: &Path) {
-    let Some(creds) = load_credentials(&credentials_path(store_path)) else {
+    let Some(key) = load_key(store_path) else {
         return;
     };
     let now = now_sgt();
@@ -74,12 +74,8 @@ pub fn spawn_refresh_if_stale(catalog: &Catalog, window: &AppWindow, store_path:
     let catalog = Arc::clone(catalog);
     let weak = window.as_weak();
     let cat_path = catalog_path(store_path);
-    let cfg = WorkerConfig {
-        base_url: WORKER_URL.to_owned(),
-        token: creds.token,
-    };
     std::thread::spawn(move || {
-        let fetched = fetch_catalog(&cfg, OffsetDateTime::now_utc());
+        let fetched = fetch_catalog(&LtaClient::default(), &key, OffsetDateTime::now_utc());
         REFRESH_IN_FLIGHT.store(false, Ordering::Release);
         let Ok(fresh) = fetched else {
             return;

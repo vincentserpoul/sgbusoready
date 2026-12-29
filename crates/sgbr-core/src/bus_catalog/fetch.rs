@@ -2,20 +2,17 @@
 //! Pagination is sequential (page count is unknown up front); this runs on a
 //! background thread in the app, so wall-time isn't on any UI path.
 
-use std::time::Duration;
-
 use serde::Deserialize;
 use time::OffsetDateTime;
-use ureq::Agent;
 
 use crate::bus_catalog::model::{BusCatalog, BusStop};
 use crate::bus_catalog::parse::assemble_catalog;
 use crate::error::CoreError;
+use crate::lta::account_key::AccountKey;
+use crate::lta::client::LtaClient;
 
-const BUS_STOPS_URL: &str = "https://datamall2.mytransport.sg/ltaodataservice/BusStops";
-const BUS_ROUTES_URL: &str = "https://datamall2.mytransport.sg/ltaodataservice/BusRoutes";
+/// `DataMall` returns at most this many records per call.
 const PAGE_SIZE: usize = 500;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize)]
 struct StopsPage {
@@ -71,71 +68,62 @@ fn parse_routes_page(json: &str) -> Result<Vec<(String, String)>, CoreError> {
         .collect())
 }
 
-/// `OData` page URL: `{base}?$skip={skip}`.
-#[must_use]
-pub fn page_url(base: &str, skip: usize) -> String {
-    format!("{base}?$skip={skip}")
-}
-
-fn fetch_page(agent: &Agent, account_key: &str, url: &str) -> Result<String, CoreError> {
-    agent
-        .get(url)
-        .header("AccountKey", account_key)
-        .header("accept", "application/json")
-        .call()
-        .map_err(|e| CoreError::Http(e.to_string()))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| CoreError::Http(e.to_string()))
-}
-
 fn fetch_all<T>(
-    agent: &Agent,
-    account_key: &str,
-    base: &str,
+    client: &LtaClient,
+    key: &AccountKey,
+    dataset: &str,
     parse: impl Fn(&str) -> Result<Vec<T>, CoreError>,
 ) -> Result<Vec<T>, CoreError> {
     let mut all: Vec<T> = Vec::new();
-    let mut skip = 0;
     loop {
-        let json = fetch_page(agent, account_key, &page_url(base, skip))?;
-        let page = parse(&json)?;
+        let page = parse(&client.get(key, &format!("{dataset}?$skip={}", all.len()))?)?;
         let count = page.len();
         all.extend(page);
         if count < PAGE_SIZE {
-            break;
+            return Ok(all);
         }
-        skip += PAGE_SIZE;
     }
-    Ok(all)
 }
 
 /// Fetch and assemble the whole catalog; `now` stamps `fetched_at_unix`.
 ///
 /// # Errors
-/// Returns [`CoreError::Http`]/[`CoreError::Parse`] on any page failure (partial
-/// data is discarded — the caller keeps its existing cache).
-pub fn fetch_catalog(account_key: &str, now: OffsetDateTime) -> Result<BusCatalog, CoreError> {
-    let agent = Agent::new_with_config(
-        Agent::config_builder()
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .build(),
-    );
-    let stops = fetch_all(&agent, account_key, BUS_STOPS_URL, parse_stops_page)?;
-    let pairs = fetch_all(&agent, account_key, BUS_ROUTES_URL, parse_routes_page)?;
+/// Any page failure (partial data is discarded; the caller keeps its existing
+/// cache).
+pub fn fetch_catalog(
+    client: &LtaClient,
+    key: &AccountKey,
+    now: OffsetDateTime,
+) -> Result<BusCatalog, CoreError> {
+    let stops = fetch_all(client, key, "BusStops", parse_stops_page)?;
+    let pairs = fetch_all(client, key, "BusRoutes", parse_routes_page)?;
     Ok(assemble_catalog(stops, pairs, now))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BUS_STOPS_URL, page_url, parse_routes_page, parse_stops_page};
+    use time::OffsetDateTime;
+
+    use super::{PAGE_SIZE, fetch_catalog, parse_routes_page, parse_stops_page};
+    use crate::lta::client::tests::{key, serve};
 
     #[test]
-    fn builds_skip_url() {
-        assert_eq!(
-            page_url(BUS_STOPS_URL, 500),
-            "https://datamall2.mytransport.sg/ltaodataservice/BusStops?$skip=500"
-        );
+    fn fetch_follows_pages_until_a_short_one() {
+        let stop = r#"{"BusStopCode":"01012","RoadName":"R","Description":"D"}"#;
+        let full = format!(r#"{{"value":[{}]}}"#, vec![stop; PAGE_SIZE].join(","));
+        let last = format!(r#"{{"value":[{stop}]}}"#);
+        let routes = r#"{"value":[{"ServiceNo":"15","BusStopCode":"01012"}]}"#.to_owned();
+        let (client, server) = serve(vec![(200, full), (200, last), (200, routes)]);
+
+        let catalog =
+            fetch_catalog(&client, &key(), OffsetDateTime::UNIX_EPOCH).expect("fetch catalog");
+
+        assert_eq!(catalog.stops.len(), PAGE_SIZE + 1);
+        assert_eq!(catalog.services("01012"), ["15".to_owned()]);
+        let heads = server.join().expect("server");
+        assert!(heads[0].starts_with("GET /BusStops?$skip=0 "));
+        assert!(heads[1].starts_with("GET /BusStops?$skip=500 "));
+        assert!(heads[2].starts_with("GET /BusRoutes?$skip=0 "));
     }
 
     #[test]

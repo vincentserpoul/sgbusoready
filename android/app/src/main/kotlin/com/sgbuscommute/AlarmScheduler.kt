@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 
 /** Schedules an exact alarm at the next commute window boundary. */
 object AlarmScheduler {
@@ -23,7 +24,7 @@ object AlarmScheduler {
         )
         // USE_EXACT_ALARM (manifest) lets an alarm-clock-style app schedule exact
         // alarms without the user toggle. Fall back if it's somehow unavailable.
-        if (am.canScheduleExactAlarms()) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
             am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
         } else {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)

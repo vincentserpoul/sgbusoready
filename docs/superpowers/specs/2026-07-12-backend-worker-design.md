@@ -1,7 +1,7 @@
 # Backend Worker — Design
 
 **Date:** 2026-07-12
-**Status:** Approved (brainstorming)
+**Status:** Superseded 2026-12-29: the worker was removed. The app calls `DataMall` directly with a key the user enters.
 
 ## Summary
 

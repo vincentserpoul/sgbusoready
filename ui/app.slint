@@ -31,7 +31,7 @@ struct StopResult {
     road: string,
 }
 
-enum Screen { list, editor, search, invite }
+enum Screen { list, editor, search, key }
 
 export component AppWindow inherits Window {
     in property <[CommuteRow]> rows;
@@ -67,11 +67,12 @@ export component AppWindow inherits Window {
     in property <[StopResult]> search-results;
     in property <bool> catalog-loading;
 
-    // Invite / worker-registration state.
-    in-out property <string> invite-code;
-    in property <string> invite-error;
-    in property <bool> invite-busy;
-    in property <bool> registered;
+    // LTA account key state.
+    in-out property <string> key-input;
+    in property <string> key-error;
+    in property <bool> key-busy;
+    in property <bool> has-key;
+    in property <string> request-key-url;
 
     callback save();
     callback delete(int);
@@ -83,7 +84,9 @@ export component AppWindow inherits Window {
     callback remove-stop(int);
     callback pick-time(string);
     callback screen-changed(bool);
-    callback register-invite(string);
+    callback save-key();
+    // For platforms where Slint can't open the browser itself.
+    callback open-url-fallback(string);
 
     // Keep the native side informed which screen is showing (for Back handling).
     changed screen => {
@@ -105,11 +108,26 @@ export component AppWindow inherits Window {
             padding-bottom: 16px;
             padding-top: root.top-inset + 16px;
             spacing: 12px;
-            Text {
-                text: "Commutes";
-                font-size: Type.title;
-                font-weight: 800;
-                color: Palette.text;
+            HorizontalLayout {
+                Text {
+                    text: "Commutes";
+                    font-size: Type.title;
+                    font-weight: 800;
+                    color: Palette.text;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.has-key: Rectangle {
+                    width: key-link.preferred-width + 16px;
+                    key-link := Text {
+                        text: "LTA key";
+                        font-size: Type.caption;
+                        color: Palette.text-dim;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => { root.screen = Screen.key; }
+                    }
+                }
             }
             // At-a-glance status banner (relative — Live now / Next … / idle).
             Rectangle {
@@ -132,8 +150,8 @@ export component AppWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; }
                 }
             }
-            // Not-yet-registered prompt: tap through to the invite screen.
-            if !root.registered: Rectangle {
+            // Without a key nothing can load: tap through to the key screen.
+            if !root.has-key: Rectangle {
                 border-radius: 14px;
                 background: Palette.hero;
                 border-width: 1px;
@@ -141,7 +159,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding: 14px;
                     Text {
-                        text: "Not connected — tap to enter invite code";
+                        text: "Tap to add your LTA key";
                         font-size: Type.body;
                         font-weight: 600;
                         color: Palette.accent-warm;
@@ -150,7 +168,7 @@ export component AppWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; }
                 }
                 TouchArea {
-                    clicked => { root.screen = Screen.invite; }
+                    clicked => { root.screen = Screen.key; }
                 }
             }
             ScrollView {
@@ -441,41 +459,67 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---- Invite screen ----
+    // ---- LTA account key screen ----
     Rectangle {
-        visible: root.screen == Screen.invite;
+        visible: root.screen == Screen.key;
         PhoneColumn {
         VerticalLayout {
             padding-top: root.top-inset;
             AppBar {
-                title: "Connect";
+                title: "LTA account key";
                 show-back: true;
-                back => { root.screen = Screen.list; }
+                back => {
+                    kf.defocus();
+                    root.screen = Screen.list;
+                }
             }
             VerticalLayout {
                 padding: 16px;
-                spacing: 10px;
+                spacing: 12px;
+                alignment: start;
                 Text {
-                    text: "Enter the invite code your server gave you.";
+                    text: "Bus times come straight from LTA DataMall, which needs your own free account key. Request one on LTA's site, then paste it here.";
                     font-size: Type.body;
                     color: Palette.text-dim;
                     wrap: word-wrap;
                 }
-                TextField {
-                    placeholder: "Invite code";
-                    text <=> root.invite-code;
+                GhostButton {
+                    text: "Request a free key";
+                    clicked => {
+                        if (!Platform.open-url(root.request-key-url)) {
+                            root.open-url-fallback(root.request-key-url);
+                        }
+                    }
                 }
-                if root.invite-error != "": Text {
-                    text: root.invite-error;
+                Text {
+                    text: root.request-key-url;
+                    font-size: Type.label;
+                    color: Palette.text-faint;
+                    wrap: char-wrap;
+                }
+                kf := TextField {
+                    placeholder: root.has-key ? "Replace the saved key" : "Account key";
+                    text <=> root.key-input;
+                }
+                if root.key-error != "": Text {
+                    text: root.key-error;
                     color: Palette.danger;
                     font-size: Type.caption;
                     wrap: word-wrap;
                 }
-                Rectangle { height: 6px; }
                 PrimaryButton {
-                    text: root.invite-busy ? "Connecting…" : "Connect";
-                    enabled: !root.invite-busy;
-                    clicked => { root.register-invite(root.invite-code); }
+                    text: root.key-busy ? "Checking…" : "Save key";
+                    enabled: !root.key-busy;
+                    clicked => {
+                        kf.defocus();
+                        root.save-key();
+                    }
+                }
+                Text {
+                    text: "The key stays on this device and is only sent to LTA.";
+                    font-size: Type.label;
+                    color: Palette.text-faint;
+                    wrap: word-wrap;
                 }
             }
         }

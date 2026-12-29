@@ -13,13 +13,10 @@ use sgbr_core::commute::display::{format_next_time, format_timeline_labels};
 use sgbr_core::commute::model::Commute;
 use sgbr_core::commute::schedule::active_stop_plans;
 use sgbr_core::commute::store::CommuteStore;
-use sgbr_core::lta::arrival::{ArrivalItem, StopArrivals};
+use sgbr_core::lta::arrival::StopArrivals;
 
 use crate::feed::feed;
-use crate::{
-    AppWindow, ArrivalTag, CommuteRow, StopLane, WORKER_URL, credentials_path, load_credentials,
-    now_sgt,
-};
+use crate::{AppWindow, ArrivalTag, CommuteRow, StopLane, load_key, now_sgt};
 
 /// The 7 weekday flags (Mon..Sun) of a commute's active days, for the day pills.
 fn day_flags(commute: &Commute) -> Vec<bool> {
@@ -46,45 +43,17 @@ fn counts_line(commute: &Commute) -> String {
     format!("{stops} stops · {buses} buses")
 }
 
-/// Keep only the arrival groups (and, within each group, the buses) that are
-/// in `tracked`; drop a group left with no buses after filtering. Order is
-/// preserved (the feed's snapshots are already ascending by minute).
-fn filter_items(items: &[ArrivalItem], tracked: &[String]) -> Vec<ArrivalItem> {
-    items
-        .iter()
-        .filter_map(|item| {
-            let buses: Vec<String> = item
-                .buses
-                .iter()
-                .filter(|b| tracked.contains(b))
-                .cloned()
-                .collect();
-            if buses.is_empty() {
-                None
-            } else {
-                Some(ArrivalItem {
-                    minutes: item.minutes,
-                    buses,
-                })
-            }
-        })
-        .collect()
-}
-
-/// Build one active commute's stop lanes from the feed's cached snapshots
-/// (no network — the feed's background stream thread keeps them warm), each
-/// filtered down to the buses that commute-stop actually tracks.
-fn commute_stop_arrivals_from_feed(commute: &Commute) -> (Vec<StopArrivals>, i32) {
-    let stops: Vec<StopArrivals> = commute
+/// One active commute's stop lanes, from the feed's latest responses.
+fn commute_stop_arrivals(commute: &Commute, now: OffsetDateTime) -> Vec<StopArrivals> {
+    commute
         .stops
         .iter()
         .map(|stop| StopArrivals {
             code: stop.code.clone(),
             name: stop.name.clone(),
-            items: filter_items(&feed().items_for(&stop.code), &stop.buses),
+            items: feed().items_for(&stop.code, &stop.buses, now),
         })
-        .collect();
-    (stops, i32::from(commute.scale_minutes()))
+        .collect()
 }
 
 /// Assign each arrival a stagger row so pills that would overlap horizontally are
@@ -167,26 +136,23 @@ fn lanes_model(
     ModelRc::new(VecModel::from(lanes))
 }
 
-/// Recompute the desired stop/bus subscription set from the active commutes
-/// and hand it to the arrivals feed, then rebuild every list row from the
-/// feed's cached snapshots — synchronously, on the UI thread. No network
-/// happens here: `feed().set_plans` only (re)starts/reconnects the
-/// background stream thread when the plan actually changes; reading the
-/// cache back is a couple of `HashMap` lookups.
+/// Tell the arrivals feed which stops the active commutes need, then rebuild
+/// every list row from its latest responses. Runs on the UI thread, so no
+/// network happens here.
 pub fn refresh_arrivals(window: &AppWindow, store: &CommuteStore, store_path: &Path) {
     let now = now_sgt();
     let plans = active_stop_plans(&store.commutes, now);
-    let creds = load_credentials(&credentials_path(store_path));
-    feed().set_plans(plans, creds.as_ref(), WORKER_URL);
+    feed().set_plans(&plans, load_key(store_path).as_ref());
 
     let today = i32::from(now.weekday().number_days_from_monday());
     let mut rows: Vec<CommuteRow> = Vec::new();
     for (i, c) in store.commutes.iter().enumerate() {
         let active = c.is_active_at(now);
-        let (stops, scale) = if active {
-            commute_stop_arrivals_from_feed(c)
+        let scale = i32::from(c.scale_minutes());
+        let stops = if active {
+            commute_stop_arrivals(c, now)
         } else {
-            (Vec::new(), i32::from(c.scale_minutes()))
+            Vec::new()
         };
         let (start_label, end_label) = if active {
             format_timeline_labels(now, c.scale_minutes())
@@ -210,42 +176,7 @@ pub fn refresh_arrivals(window: &AppWindow, store: &CommuteStore, store_path: &P
 
 #[cfg(test)]
 mod tests {
-    use super::{ArrivalItem, filter_items, stagger_rows};
-
-    fn item(minutes: i64, buses: &[&str]) -> ArrivalItem {
-        ArrivalItem {
-            minutes,
-            buses: buses.iter().map(|b| (*b).to_owned()).collect(),
-        }
-    }
-
-    fn owned(buses: &[&str]) -> Vec<String> {
-        buses.iter().map(|b| (*b).to_owned()).collect()
-    }
-
-    #[test]
-    fn filter_items_keeps_only_tracked_buses_within_each_group() {
-        let items = vec![item(3, &["14", "15"]), item(9, &["16"])];
-        let filtered = filter_items(&items, &owned(&["15"]));
-        assert_eq!(filtered, vec![item(3, &["15"])]);
-    }
-
-    #[test]
-    fn filter_items_drops_a_group_left_with_no_tracked_buses() {
-        let items = vec![item(3, &["14"]), item(9, &["15"])];
-        let filtered = filter_items(&items, &owned(&["15"]));
-        assert_eq!(filtered, vec![item(9, &["15"])]);
-    }
-
-    #[test]
-    fn filter_items_preserves_order() {
-        let items = vec![item(3, &["15"]), item(9, &["16"]), item(20, &["15"])];
-        let filtered = filter_items(&items, &owned(&["15", "16"]));
-        assert_eq!(
-            filtered,
-            vec![item(3, &["15"]), item(9, &["16"]), item(20, &["15"])]
-        );
-    }
+    use super::stagger_rows;
 
     #[test]
     fn well_spread_arrivals_share_the_bottom_row() {
