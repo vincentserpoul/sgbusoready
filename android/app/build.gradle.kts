@@ -51,5 +51,5 @@ android {
 dependencies {
     // Kotlin glue: NotificationCompat. 1.17.0+ adds the Android 16 Live Update
     // promotion APIs (setRequestPromotedOngoing / setShortCriticalText).
-    implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.core:core-ktx:1.20.0")
 }
