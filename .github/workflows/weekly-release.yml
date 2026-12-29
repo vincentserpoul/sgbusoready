@@ -90,13 +90,23 @@ jobs:
         if: steps.update.outputs.changed == 'true'
         run: cargo test --locked --workspace --all-targets
 
+      # All of these come with the runner image. ANDROID_JAR is for Slint's build
+      # script: cargo-ndk sets ANDROID_PLATFORM to the minimum API level, and
+      # without ANDROID_JAR the script looks for that platform and fails.
+      - name: Select the Android toolchain
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          {
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME"
+            echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar"
+          } >> "$GITHUB_ENV"
+
       # The same build release.yml does, minus the signature, so a bad update
       # is caught before anything is tagged.
       - name: Build the APK
         if: steps.update.outputs.changed == 'true'
-        run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          just release-android
+        run: just release-android
 
       - name: Upload Cargo.lock
         if: steps.update.outputs.changed == 'true'

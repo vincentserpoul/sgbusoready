@@ -51,9 +51,16 @@ jobs:
         with:
           tool: cargo-ndk
 
-      # The runner image ships the Android SDK, NDK and JDK 17.
-      - name: Select the NDK
-        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      # All of these come with the runner image. ANDROID_JAR is for Slint's build
+      # script: cargo-ndk sets ANDROID_PLATFORM to the minimum API level, and
+      # without ANDROID_JAR the script looks for that platform and fails.
+      - name: Select the Android toolchain
+        run: |
+          {
+            echo "JAVA_HOME=$JAVA_HOME_21_X64"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME"
+            echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar"
+          } >> "$GITHUB_ENV"
 
       - name: Build the native library
         run: >-
